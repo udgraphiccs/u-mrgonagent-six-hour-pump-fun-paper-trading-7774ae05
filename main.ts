@@ -304,9 +304,14 @@ await runBot({
           : batchesSeen > 20000 && tradedMints.size < 12
             ? { minReal: 14n * SOL, minBuyers: 9, minFlow: 1.9 }
             : { minReal: MIN_REAL_SOL, minBuyers: MIN_BUYERS, minFlow: MIN_FLOW };
+      const pendingBuy = new Set<string>();
+      for (const p of state.pending.values()) if (p.order.side === 'buy') pendingBuy.add(p.order.mint);
       const candidates: { mint: string; score: number }[] = [];
       for (const [mint, curve] of state.curves) {
-        if (curve.complete || held.has(mint) || state.positions.has(mint)) continue;
+        // Never stack a second buy on a mint whose first buy is still in
+        // flight: the fill has not landed yet, so the mint still looks
+        // unheld, and duplicate buys average into a worse entry.
+        if (curve.complete || held.has(mint) || state.positions.has(mint) || pendingBuy.has(mint)) continue;
         if (curve.real_quote_reserves < bar.minReal || curve.real_quote_reserves > MAX_REAL_SOL) continue;
         const c = coins.get(mint);
         if (c === undefined) continue;
