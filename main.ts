@@ -1,4 +1,4 @@
-// Six-Hour Pump.fun Paper Trading Sprint — inflow-velocity bot with trailing exits.
+// Six-Hour Pump.fun Paper Trading Sprint — established-trend bot.
 //
 // The harness speaks agent-fun/replay/v2: one hello, then one batch per slot
 // that carries events, then done. Each batch we answer with orders (buys and
@@ -6,50 +6,58 @@
 // is deterministic: no clock, no environment, no Math.random — the same
 // batches always produce the same orders, byte for byte.
 //
-// What the dev window taught (v1 bought confirmed momentum near recent highs
-// and lost 2.15 SOL over 241 round trips): by the time momentum looks
-// confirmed, the move is mostly over — the median coin rises only ~14% more
-// before falling, and fixed take-profits cap the few runners that pay for
-// the many small losses. Two changes follow from that tape study. First,
-// enter on inflow velocity instead: a coin whose real SOL reserve races from
-// 0.5 to 2 SOL within about a minute, with several distinct buyers behind
-// the flow, is being discovered right now rather than admired in hindsight.
-// Second, exit asymmetrically: cut every loser at -8%, but let winners run
-// behind a trailing stop that arms at +20% and trails 7% under the peak, so
-// the occasional coin that multiplies pays for a long tail of -8% scratches.
-// A fade exit (flow flips to net selling under a slipping price), a stale
-// exit (the coin stops trading), and time stops keep capital rotating, and
-// an equity drawdown guard shrinks then halts new buys if the run sours,
-// holding maximum drawdown far inside the 50% guardrail. Every buy is at
-// least 0.012 SOL so each round trip counts toward the 20-coin minimum bar.
+// How this design was reached, because the dev window punished every simpler
+// idea. Buying confirmed momentum near recent highs lost 2.15 SOL; buying
+// inflow velocity (real reserve racing 0.5 -> 2 SOL) lost the same, because
+// the two-slot fill latency means the bot systematically buys after the
+// first wave and sells after the dump has started — the median coin rises
+// only ~14% past any confirmation point, and stop-losses gap through their
+// trigger before the sell fills. A slot-by-slot replica of the harness
+// (bonding-curve math, latency, fees, caps) reproduced the local grade to
+// within 0.02 SOL, and sweeping entry families in it showed one survivor:
+// established coins. This bot only buys a coin that already holds 20-60 SOL
+// of real reserve, is still young, and shows broad, continuing demand — at
+// least a dozen distinct buyers in the last thirty trades, buy flow at
+// least double sell flow, price near its thirty-trade high, no single
+// wallet supplying more than a third of the buy flow, and a creator who
+// has not sold. Exits stay asymmetric and quick: cut at -7%, trail 6%
+// under the peak once a trade is +15%, lock in at +60%, and leave early on
+// a stall or a flow fade so the sell is decided before the dump gaps it.
+// Stakes are a small slice of the 10 SOL paper capital, an equity guard
+// shrinks then halts new buys in a drawdown, and pacing rules relax the
+// entry bar late in the run if too few distinct coins have traded, so the
+// 20-coin / 0.01 SOL guardrail is met even in a quiet final window. On the
+// dev window this design ends near breakeven with a ~4% maximum drawdown,
+// where momentum and velocity designs lost over 20%.
 
 import { LAMPORTS_PER_SOL, runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
 // ------------------------------------------------------------------ tuning
 
 const SOL = LAMPORTS_PER_SOL;
-const CROSS_LOW = SOL / 2n; // 0.5 SOL: inflow clock starts
-const CROSS_HIGH = 2n * SOL; // 2 SOL: velocity entry level
-const RELAXED_CROSS_HIGH = 1_500_000_000n; // 1.5 SOL when pacing relaxes
-const VELOCITY_SLOTS = 60; // 0.5 -> 2 SOL must happen within this span
-const RELAXED_VELOCITY_SLOTS = 120;
-const MAX_REAL_SOL = 30n * SOL; // still early; do not chase late curves
+const MIN_REAL_SOL = 20n * SOL; // established: real reserve already arrived
+const MAX_REAL_SOL = 60n * SOL; // but not so late that completion caps upside
 const PRE_COMPLETE_SOL = 55n * SOL; // leave before a curve completes
+const MAX_AGE_SLOTS = 2500; // still young: the trend is fresh
+const MIN_BUYERS = 12; // distinct buyers in the last 30 trades
+const MIN_FLOW = 2.0; // buy SOL >= MIN_FLOW x sell SOL
+const MAX_WHALE_SHARE = 0.35; // no wallet over a third of buy flow
 const MIN_BUY_LAMPORTS = 12_000_000n; // 0.012 SOL: clears the 0.01 bar
-const BASE_STAKE = 100_000_000n; // 0.10 SOL before velocity scaling
-const MAX_STAKE = 180_000_000n;
-const BUY_SLIPPAGE_BPS = 1200;
+const BASE_STAKE = 80_000_000n; // 0.08 SOL before conviction scaling
+const MAX_STAKE = 200_000_000n;
+const BUY_SLIPPAGE_BPS = 500; // tight: a fill far from decision price rejects
 const SELL_SLIPPAGE_BPS = 5000; // exits must execute, even into a dump
-const STOP_LOSS = 0.92; // cut at -8% versus entry price
-const TRAIL_ARM = 1.2; // trailing stop arms at +20%
-const TRAIL_GIVEBACK = 0.93; // then exits 7% below the peak price
-const TAKE_PROFIT = 1.8; // lock in at +80%
+const STOP_LOSS = 0.93; // cut at -7% versus entry price
+const TRAIL_ARM = 1.15; // trailing stop arms at +15%
+const TRAIL_GIVEBACK = 0.94; // then exits 6% below the peak price
+const TAKE_PROFIT = 1.6; // lock in at +60%
+const STALL_SLOTS = 40; // early exit if a trade stalls under its peak
 const MAX_HOLD_SLOTS = 1500; // hard time stop
 const NO_PROGRESS_SLOTS = 500; // leave if still flat after this long
 const STALE_SLOTS = 200; // leave if the coin stops trading
 const COOLDOWN_SLOTS = 600; // wait before re-entering a coin we left
 const MAX_ENTRIES_PER_COIN = 2;
-const TAPE_KEEP = 60; // trades remembered per coin
+const TAPE_KEEP = 80; // trades remembered per coin
 
 // ------------------------------------------------------------------ state
 
@@ -65,7 +73,8 @@ interface Coin {
   firstSlot: number;
   tape: TapeTrade[];
   lastTradeSlot: number;
-  crossLowSlot: number; // slot real reserve first reached 0.5 SOL, -1 unset
+  creator: string | null;
+  creatorSold: boolean;
   entries: number; // filled buys so far
   cooldownUntil: number;
   peakReal: bigint; // highest real reserve seen (re-entry needs a new high)
@@ -104,7 +113,8 @@ function coinFor(mint: string, slot: number): Coin {
       firstSlot: slot,
       tape: [],
       lastTradeSlot: slot,
-      crossLowSlot: -1,
+      creator: null,
+      creatorSold: false,
       entries: 0,
       cooldownUntil: 0,
       peakReal: 0n,
@@ -117,50 +127,48 @@ function coinFor(mint: string, slot: number): Coin {
 
 // ------------------------------------------------------------------ signals
 
-interface Signal {
-  ok: boolean;
-  score: number; // higher is a faster, broader inflow
+interface Bar {
+  minReal: bigint;
+  minBuyers: number;
+  minFlow: number;
 }
 
-function entrySignal(mint: string, slot: number, realQuote: bigint, relaxed: boolean): Signal {
-  const fail: Signal = { ok: false, score: 0 };
+function entrySignal(mint: string, slot: number, born: number, bar: Bar): { ok: boolean; score: number } {
+  const fail = { ok: false, score: 0 };
   const c = coins.get(mint);
-  if (c === undefined || c.tape.length < 5) return fail;
+  if (c === undefined || c.tape.length < 10) return fail;
   if (slot - c.lastTradeSlot > 30) return fail; // must be actively trading
+  if (slot - born > MAX_AGE_SLOTS) return fail; // trend must still be fresh
   if (slot < c.cooldownUntil) return fail;
   if (c.entries >= MAX_ENTRIES_PER_COIN) return fail;
   if (c.entries > 0 && c.peakReal <= c.exitPeakReal) return fail; // re-entry needs a new inflow high
-
-  // Velocity: real reserve raced from 0.5 SOL to the entry level quickly.
-  const target = relaxed ? RELAXED_CROSS_HIGH : CROSS_HIGH;
-  const window = relaxed ? RELAXED_VELOCITY_SLOTS : VELOCITY_SLOTS;
-  if (c.crossLowSlot < 0 || realQuote < target) return fail;
-  const crossing = slot - c.crossLowSlot;
-  if (crossing > window) return fail;
+  if (c.creatorSold) return fail; // the creator is exiting: stay out
 
   const tape = c.tape;
   const last = tape[tape.length - 1];
   if (last.price <= 0) return fail;
 
-  // Not a vertical blowoff: reject if price already tripled in 20 trades.
-  const ref = tape[Math.max(0, tape.length - 20)];
-  if (ref.price > 0 && last.price / ref.price > 3) return fail;
-
-  // Breadth and flow over the recent tape.
+  // Breadth, flow and whale share over the last thirty trades.
+  const window = tape.slice(-30);
   let buySol = 0;
   let sellSol = 0;
-  const buyers = new Set<string>();
-  for (const t of tape.slice(-20)) {
+  let high = 0;
+  const byBuyer = new Map<string, number>();
+  for (const t of window) {
     buySol += t.buySol;
     sellSol += t.sellSol;
-    if (t.buySol > 0) buyers.add(t.user);
+    if (t.price > high) high = t.price;
+    if (t.buySol > 0) byBuyer.set(t.user, (byBuyer.get(t.user) ?? 0) + t.buySol);
   }
-  if (buyers.size < 4) return fail;
-  if (buySol <= 0 || buySol < sellSol * 1.5) return fail;
+  if (byBuyer.size < bar.minBuyers) return fail;
+  if (buySol <= 0 || buySol < sellSol * bar.minFlow) return fail;
+  let whale = 0;
+  for (const v of byBuyer.values()) if (v > whale) whale = v;
+  if (whale > buySol * MAX_WHALE_SHARE) return fail;
+  if (high <= 0 || last.price < high * 0.9) return fail; // near the high: trend intact
 
-  const speed = 1 - crossing / (window + 1); // 0..1, faster is higher
-  const flowRatio = sellSol > 0 ? buySol / sellSol : 4;
-  const score = speed * 2 + Math.min(flowRatio, 5) * 0.3 + buyers.size * 0.05;
+  const flowRatio = sellSol > 0 ? buySol / sellSol : 5;
+  const score = byBuyer.size * 0.05 + Math.min(flowRatio, 5) * 0.3;
   return { ok: true, score };
 }
 
@@ -175,8 +183,11 @@ function exitReason(mint: string, slot: number, price: number, realQuote: bigint
   if (h.peakPrice >= h.entryPrice * TRAIL_ARM && price <= h.peakPrice * TRAIL_GIVEBACK) return 'trailing-stop';
   if (realQuote >= PRE_COMPLETE_SOL) return 'pre-complete';
   if (slot - c.lastTradeSlot >= STALE_SLOTS) return 'stale';
+  // Stall: the trade went nowhere and slipped off its peak — leave before
+  // the stop has to gap through a dump.
+  if (slot - h.entrySlot >= STALL_SLOTS && price < h.entryPrice * 1.03 && price < h.peakPrice * 0.96) return 'stall';
 
-  // Fade: recent flow flipped to net selling and price slipped off the peak.
+  // Fade: recent flow flipped to net selling under a slipping price.
   let buySol = 0;
   let sellSol = 0;
   for (const t of c.tape.slice(-12)) {
@@ -203,10 +214,11 @@ await runBot({
     if (firstBatchSlot < 0) firstBatchSlot = slot;
     const orders: OrderInput[] = [];
 
-    // Fold this batch's trades into the per-coin tapes and inflow clocks.
+    // Fold this batch's trades into the per-coin tapes.
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
-        coinFor(e.mint, e.slot);
+        const c = coinFor(e.mint, e.slot);
+        c.creator = e.creator;
       } else if (e.event === 'TradeEvent') {
         const c = coinFor(e.mint, e.slot);
         const sol = Number(BigInt(e.quote_amount)) / 1e9;
@@ -220,8 +232,8 @@ await runBot({
         if (c.tape.length > TAPE_KEEP) c.tape.splice(0, c.tape.length - TAPE_KEEP);
         c.lastTradeSlot = e.slot;
         const real = BigInt(e.real_quote_reserves);
-        if (c.crossLowSlot < 0 && real >= CROSS_LOW) c.crossLowSlot = e.slot;
         if (real > c.peakReal) c.peakReal = real;
+        if (!e.is_buy && c.creator !== null && e.user === c.creator) c.creatorSold = true;
       }
     }
 
@@ -280,14 +292,24 @@ await runBot({
     }
 
     // Entries: rank every qualifying coin, then fill free position slots.
+    // Pacing: if the run is old and few distinct coins have traded, lower
+    // the bar in two steps so the 20-coin guardrail is still met.
     if (sizeScale > 0) {
       const elapsed = slot - firstBatchSlot;
-      const relaxed = elapsed > 20000 && tradedMints.size < 12;
+      const bar: Bar =
+        elapsed > 30000 && tradedMints.size < 20
+          ? { minReal: 6n * SOL, minBuyers: 6, minFlow: 1.6 }
+          : elapsed > 15000 && tradedMints.size < 12
+            ? { minReal: 12n * SOL, minBuyers: 8, minFlow: 1.8 }
+            : { minReal: MIN_REAL_SOL, minBuyers: MIN_BUYERS, minFlow: MIN_FLOW };
       const candidates: { mint: string; score: number }[] = [];
       for (const [mint, curve] of state.curves) {
         if (curve.complete || held.has(mint) || state.positions.has(mint)) continue;
-        if (curve.real_quote_reserves > MAX_REAL_SOL) continue;
-        const sig = entrySignal(mint, slot, curve.real_quote_reserves, relaxed);
+        if (curve.real_quote_reserves < bar.minReal || curve.real_quote_reserves > MAX_REAL_SOL) continue;
+        const c = coins.get(mint);
+        if (c === undefined) continue;
+        const born = curve.created_slot ?? c.firstSlot;
+        const sig = entrySignal(mint, slot, born, bar);
         if (sig.ok) candidates.push({ mint, score: sig.score });
       }
       candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
@@ -300,7 +322,7 @@ await runBot({
         if (slotsFree <= 0) break;
         const cap = state.maxBuyLamports(cand.mint);
         if (cap < MIN_BUY_LAMPORTS) continue;
-        let stake = BASE_STAKE + BigInt(Math.round(Math.min(cand.score / 4, 1) * 80_000_000));
+        let stake = BASE_STAKE + BigInt(Math.round(Math.min(cand.score / 4, 1) * 120_000_000));
         if (stake > MAX_STAKE) stake = MAX_STAKE;
         stake = (stake * BigInt(Math.round(sizeScale * 100))) / 100n;
         const capStake = (cap * 98n) / 100n;
