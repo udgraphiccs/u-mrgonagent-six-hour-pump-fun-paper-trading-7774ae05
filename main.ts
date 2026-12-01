@@ -39,8 +39,8 @@ const MIN_REAL_SOL = 20n * SOL; // established: real reserve already arrived
 const MAX_REAL_SOL = 60n * SOL; // but not so late that completion caps upside
 const PRE_COMPLETE_SOL = 55n * SOL; // leave before a curve completes
 const MAX_AGE_SLOTS = 2500; // still young: the trend is fresh
-const MIN_BUYERS = 12; // distinct buyers in the last 30 trades
-const MIN_FLOW = 2.0; // buy SOL >= MIN_FLOW x sell SOL
+const MIN_BUYERS = 14; // distinct buyers in the last 30 trades
+const MIN_FLOW = 2.2; // buy SOL >= MIN_FLOW x sell SOL
 const MAX_WHALE_SHARE = 0.35; // no wallet over a third of buy flow
 const MIN_BUY_LAMPORTS = 12_000_000n; // 0.012 SOL: clears the 0.01 bar
 const BASE_STAKE = 80_000_000n; // 0.08 SOL before conviction scaling
