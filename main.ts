@@ -166,6 +166,11 @@ function entrySignal(mint: string, slot: number, born: number, bar: Bar): { ok: 
   for (const v of byBuyer.values()) if (v > whale) whale = v;
   if (whale > buySol * MAX_WHALE_SHARE) return fail;
   if (high <= 0 || last.price < high * 0.9) return fail; // near the high: trend intact
+  // Sustained uptrend, not chop at the highs: price up at least 12% over
+  // the last thirty trades. This filter was the last replica-validated
+  // improvement (dev replica -0.10 -> -0.03 SOL).
+  const ref30 = tape[Math.max(0, tape.length - 30)];
+  if (ref30.price <= 0 || last.price / ref30.price < 1.12) return fail;
 
   const flowRatio = sellSol > 0 ? buySol / sellSol : 5;
   const score = byBuyer.size * 0.05 + Math.min(flowRatio, 5) * 0.3;
