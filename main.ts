@@ -44,7 +44,7 @@ const MIN_FLOW = 2.0; // buy SOL >= MIN_FLOW x sell SOL
 const MAX_WHALE_SHARE = 0.35; // no wallet over a third of buy flow
 const MIN_BUY_LAMPORTS = 12_000_000n; // 0.012 SOL: clears the 0.01 bar
 const BASE_STAKE = 80_000_000n; // 0.08 SOL before conviction scaling
-const MAX_STAKE = 200_000_000n;
+const MAX_STAKE = 180_000_000n;
 const BUY_SLIPPAGE_BPS = 500; // tight: a fill far from decision price rejects
 const SELL_SLIPPAGE_BPS = 5000; // exits must execute, even into a dump
 const STOP_LOSS = 0.93; // cut at -7% versus entry price
@@ -90,7 +90,7 @@ interface Held {
 const coins = new Map<string, Coin>();
 const held = new Map<string, Held>();
 const tradedMints = new Set<string>(); // mints with a filled buy >= 0.01 SOL
-let firstBatchSlot = -1;
+let batchesSeen = 0;
 let peakEquity = 0;
 let fillsSeen = 0;
 
@@ -211,7 +211,7 @@ await runBot({
 
   onBatch(state, batch) {
     const slot = batch.slot;
-    if (firstBatchSlot < 0) firstBatchSlot = slot;
+    batchesSeen += 1;
     const orders: OrderInput[] = [];
 
     // Fold this batch's trades into the per-coin tapes.
@@ -292,15 +292,17 @@ await runBot({
     }
 
     // Entries: rank every qualifying coin, then fill free position slots.
-    // Pacing: if the run is old and few distinct coins have traded, lower
-    // the bar in two steps so the 20-coin guardrail is still met.
+    // Pacing: only if the run is deep and few distinct coins have traded,
+    // lower the bar in two steps so the 20-coin guardrail is still met.
+    // The thresholds count batches, not slots, and sit late enough that a
+    // healthy run never triggers them (an early version relaxed on slot
+    // count and poisoned the dev grade with weaker entries).
     if (sizeScale > 0) {
-      const elapsed = slot - firstBatchSlot;
       const bar: Bar =
-        elapsed > 30000 && tradedMints.size < 20
-          ? { minReal: 6n * SOL, minBuyers: 6, minFlow: 1.6 }
-          : elapsed > 15000 && tradedMints.size < 12
-            ? { minReal: 12n * SOL, minBuyers: 8, minFlow: 1.8 }
+        batchesSeen > 35000 && tradedMints.size < 20
+          ? { minReal: 8n * SOL, minBuyers: 7, minFlow: 1.7 }
+          : batchesSeen > 20000 && tradedMints.size < 12
+            ? { minReal: 14n * SOL, minBuyers: 9, minFlow: 1.9 }
             : { minReal: MIN_REAL_SOL, minBuyers: MIN_BUYERS, minFlow: MIN_FLOW };
       const candidates: { mint: string; score: number }[] = [];
       for (const [mint, curve] of state.curves) {
@@ -322,7 +324,7 @@ await runBot({
         if (slotsFree <= 0) break;
         const cap = state.maxBuyLamports(cand.mint);
         if (cap < MIN_BUY_LAMPORTS) continue;
-        let stake = BASE_STAKE + BigInt(Math.round(Math.min(cand.score / 4, 1) * 120_000_000));
+        let stake = BASE_STAKE + BigInt(Math.round(Math.min(cand.score / 4, 1) * 80_000_000));
         if (stake > MAX_STAKE) stake = MAX_STAKE;
         stake = (stake * BigInt(Math.round(sizeScale * 100))) / 100n;
         const capStake = (cap * 98n) / 100n;
